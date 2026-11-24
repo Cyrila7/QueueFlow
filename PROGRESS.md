@@ -1,6 +1,6 @@
 # QueueFlow progress
 
-Last updated: November 23, 2026.
+Last updated: November 24, 2026.
 
 Target: resume-ready MVP by December 1, 2026, without sacrificing understanding or correctness.
 
@@ -41,7 +41,7 @@ Limitations: tests require local PostgreSQL; listing is currently unpaginated; p
 
 Milestone 3 readability refactor verified on November 16, 2026: replaced `var` in JobService/JobController with explicit types, simplified GET methods to call repository methods directly, and added beginner-friendly comments explaining submission transactions, flushing, rollback before recovery, and constraint checks. Submission transaction boundaries and API behavior are preserved. AGENTS.md now prefers explicit Java types. `./mvnw -B test` passed all 10 existing tests with 0 failures/errors/skips.
 
-Not yet implemented: retries, backoff, robust idempotent processing, or DLQ; transactional outbox; custom metrics; frontend; CI; application containerization.
+Not yet implemented: automatic crash recovery, full side-effect idempotency, or final DLQ; transactional outbox; custom metrics; frontend; CI; application containerization.
 
 Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B spring-boot:run` started successfully. `/actuator/health` returned HTTP 200 with overall, `db`, and `rabbit` status `UP`; `/actuator/info` returned HTTP 200 with `{}` (no custom info configured). The verification application was stopped afterward; existing containers were left running. Maven required access outside the sandbox to its cache and local services. Tests emitted non-failing Mockito/Java dynamic-agent warnings.
 
@@ -61,7 +61,7 @@ Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B
 2. [x] Implement `Job`, `JobStatus`, `JobType`, and the repository.
 3. [x] Implement the core REST API.
 4. [x] Implement RabbitMQ asynchronous processing.
-5. [ ] Implement retries, backoff, idempotency, and DLQ.
+5. [ ] Complete reliability: retries/backoff and locked claims verified; final DLQ and full side-effect idempotency remain deferred.
 6. [ ] Implement the transactional outbox.
 7. [ ] Add monitoring and automated tests (test important behavior throughout development).
 8. [ ] Build the React and TypeScript dashboard.
@@ -70,7 +70,7 @@ Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B
 11. [ ] Complete README and architecture documentation.
 12. [ ] Consider optional AWS deployment after the core MVP.
 
-Next feature, when explicitly requested: implement retries, backoff, idempotency, and DLQ.
+Next feature: agree the next reliability scope before implementation; final DLQ and outbox are not implemented.
 
 ## Milestone 4 — verified November 23, 2026
 
@@ -83,3 +83,40 @@ Next feature, when explicitly requested: implement retries, backoff, idempotency
 - Verification: ./mvnw -B clean test passed all 13 tests (0 failures/errors/skips), including all 10 existing tests and 3 live PostgreSQL/RabbitMQ tests for ID-only publishing/no duplicate publishing, rollback suppression, and successful listener processing. Docker Desktop and the existing containers were started for verification. Test listener startup/type issues were corrected before the successful clean run.
 
 Known delivery limitation: PostgreSQL commit and RabbitMQ publishing are separate operations. A process crash or publish failure after commit can leave a PENDING job without a message; duplicates intentionally do not republish. A publish exception can reach the HTTP caller even though the job was committed. Broker confirms/routing verification and transactional outbox are not implemented yet. Worker failures are discarded from the queue for now and are not automatically recovered.
+
+## Milestone 5 retry reliability — verified November 24, 2026
+
+Implemented the approved retry subset; the final DLQ remains deferred.
+
+- Maximum three work attempts per job, counted in PostgreSQL before work starts. Retry timing is now 2 seconds and 4 seconds, superseding the original 5/10-second instructions.
+- Durable per-delay queues use fixed TTL and dead-letter routing back to the existing main queue. Workers never sleep for backoff; broker delays are minimums, not exact execution times.
+- JobRepository uses a pessimistic row lock during claims. Job.nextAttemptAt is internal scheduling state and does not change response DTOs or submission idempotency.
+- Only TransientJobException from JobProcessor triggers retries. Other work exceptions are permanent; permanent and exhausted failures commit FAILED. Infrastructure errors are handled separately.
+- JobProducer publishes persistent ID-only messages with correlated confirms and mandatory routing, checking both confirmation and returned messages. Confirmation waiting is bounded at five seconds; it is not a backoff wait.
+- Early deliveries are republished to a delay queue without incrementing attempts and acknowledged only after confirmation. This may extend the wait by another full delay.
+- A failed retry publication leaves PENDING/nextAttemptAt committed, requeues the original delivery, and pauses jobWorker with an error log. After repairing the broker/routing/database, restart the application to resume. No new retry record is needed.
+- Successful/terminal database commits and confirmed retry publications precede acknowledgments. Ack I/O errors propagate without being misclassified as work failures or scheduling another retry. COMPLETED/FAILED deliveries skip work.
+- JobProcessor is a concrete class containing the simulated log statement, allowing tests to inject failures without special production payload commands.
+- No new dependencies, final DLQ, transactional outbox, Redis, AWS, jitter, or automatic crash recovery were added.
+
+Verification: ./mvnw -B clean test passed 23 tests with 0 failures/errors/skips, preserving all 13 existing tests and adding 10 tests. New coverage includes transient recovery, real 2/4-second TTL routing and exhaustion, permanent failure, early duplicates, unroutable retry publication and resumption after repair, concurrent claims, attempt limits/terminal deliveries, ack failure, broker nack, and failed confirmation futures. Hibernate added next_attempt_at; logs confirmed locking SQL. Docker Desktop and existing services were started for verification. The initial test attempt failed while services were stopped. Existing non-failing Mockito/JVM warnings remain.
+
+### Remaining reliability gaps
+
+- PostgreSQL and RabbitMQ are not atomic. A crash after initial job commit but before publication can still strand a PENDING job; confirms do not replace an outbox.
+- Retry publish/ack uncertainty can produce duplicate messages. Database state and row locking limit duplicate work, but external side effects are not exactly-once.
+- A crash or database failure after PROCESSING commits can leave that job stuck. Redelivery of PROCESSING is skipped, not automatically recovered. A future lease/recovery design is required; restarting alone does not reset such jobs.
+- Classic-queue TTL dead-letter transfers are not guaranteed lossless during broker/routing failures. Confirmation of the retry publish does not confirm the later TTL transfer.
+- Pausing on infrastructure errors intentionally requires operator repair and application restart; there is no automatic recovery loop.
+- No terminal message archive exists: FAILED is retained in PostgreSQL and its delivery acknowledged. Malformed IDs are logged and rejected without requeue.
+- Durable queues and persistent messages do not make the single-node Docker broker highly available.
+
+Local verification: run docker compose up -d, then ./mvnw spring-boot:run. Normal submitted jobs still complete immediately through simulated work. Retry failure scenarios are exercised by ./mvnw -B test using mocked JobProcessor failures and isolated queues; tests do not add failure commands to the public API.
+
+## Implementation and partial review checkpoint — November 24, 2026
+
+- Reran ./mvnw -B clean test: all 23 tests passed, with 0 failures, errors, or skipped tests. The first rerun failed because PostgreSQL was unavailable; after starting the existing Compose services, the complete suite passed.
+- Inspected the tracked Git diff and all four new source/test files. Reviewed retry queue TTL/routing, persisted attempt limits and nextAttemptAt, row-lock transaction boundaries, confirmation/return handling, manual ack placement, and early-delivery/retry-publication failure paths. git diff --check passed.
+- This is a partial code review, not a full production reliability audit. The infrastructure-failure tests invoke the worker with mocked channels and disabled listeners; they do not prove live listener pause/requeue behavior during a broker disconnect. The confirmation-failure test completes a future exceptionally rather than exercising the five-second timeout.
+- Existing known gaps remain: database/broker dual writes, stuck PROCESSING after crashes or persistence failures, possible duplicate deliveries, classic-queue TTL transfer loss, and manual restart after infrastructure repair. No final DLQ, outbox, or automatic crash recovery was added.
+- No additional implementation changes were made for this checkpoint. The retry implementation, configuration, tests, and documentation are being committed with the requested message; no push is authorized.

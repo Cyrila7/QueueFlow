@@ -1,7 +1,7 @@
 package com.queueflow.messaging;
 
 import java.io.IOException;
-import java.util.Optional;
+import java.time.Instant;
 import com.queueflow.entity.Job;
 import com.queueflow.entity.JobStatus;
 import com.queueflow.repository.JobRepository;
@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -19,45 +20,98 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class JobWorker {
     private static final Logger log = LoggerFactory.getLogger(JobWorker.class);
     private final JobRepository repository;
+    private final JobProducer producer;
+    private final JobProcessor processor;
+    private final RabbitListenerEndpointRegistry listeners;
     private final TransactionTemplate transactions;
 
-    public JobWorker(JobRepository repository, PlatformTransactionManager transactionManager) {
+    public JobWorker(JobRepository repository, PlatformTransactionManager manager,
+            JobProducer producer, JobProcessor processor, RabbitListenerEndpointRegistry listeners) {
         this.repository = repository;
-        transactions = new TransactionTemplate(transactionManager);
+        this.producer = producer;
+        this.processor = processor;
+        this.listeners = listeners;
+        transactions = new TransactionTemplate(manager);
         transactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
-    @RabbitListener(queues = "${queueflow.jobs.queue:queueflow.jobs}", ackMode = "MANUAL")
+    @RabbitListener(id = "jobWorker", queues = "${queueflow.jobs.queue:queueflow.jobs}", ackMode = "MANUAL")
     public void process(String jobId, Message message, Channel channel) throws IOException {
-        long deliveryTag = message.getMessageProperties().getDeliveryTag();
+        long tag = message.getMessageProperties().getDeliveryTag();
+        Long id;
         try {
-            Long id = Long.valueOf(jobId);
-            Boolean started = transactions.execute(transaction -> {
-                Optional<Job> existing = repository.findById(id);
-                if (existing.isEmpty() || existing.get().getStatus() != JobStatus.PENDING) {
-                    return false;
-                }
-                Job job = existing.get();
-                job.setStatus(JobStatus.PROCESSING);
-                job.setAttemptCount(job.getAttemptCount() + 1);
-                repository.saveAndFlush(job);
-                return true;
-            });
-            if (Boolean.TRUE.equals(started)) {
-                log.info("Simulating work for job {}", id);
-                // A separate commit makes PROCESSING visible before work completes.
-                transactions.executeWithoutResult(transaction -> {
-                    Job job = repository.findById(id).orElseThrow();
-                    job.setStatus(JobStatus.COMPLETED);
-                    repository.saveAndFlush(job);
-                });
-            }
-        } catch (RuntimeException exception) {
-            log.error("Job message {} failed; rejecting without retry", jobId, exception);
-            channel.basicNack(deliveryTag, false, false);
+            id = Long.valueOf(jobId);
+        } catch (NumberFormatException exception) {
+            log.error("Discarding malformed job ID {}", jobId);
+            channel.basicReject(tag, false);
             return;
         }
-        // Acknowledge only after the database changes have committed.
-        channel.basicAck(deliveryTag, false);
+        try {
+            Job job = transactions.execute(transaction -> claim(id));
+            if (job != null) {
+                if (job.getStatus() == JobStatus.PENDING) {
+                    // Never discard an early delivery: replace it with a confirmed delayed message.
+                    producer.publishRetry(id, job.getAttemptCount());
+                } else {
+                    runAttempt(job);
+                }
+            }
+        } catch (RuntimeException exception) {
+            // Keep the original delivery and pause instead of hot-looping on an infrastructure outage.
+            log.error("Infrastructure failure for job {}; requeueing and pausing jobWorker. Restart after repair.",
+                    id, exception);
+            channel.basicNack(tag, false, true);
+            listeners.getListenerContainer("jobWorker").stop(() -> log.warn("jobWorker paused"));
+            return;
+        }
+        // Keep ack outside the processing catch: an ack failure must not schedule another retry.
+        channel.basicAck(tag, false);
+    }
+
+    private Job claim(Long id) {
+        Job job = repository.findByIdForUpdate(id).orElse(null);
+        if (job == null || job.getStatus() != JobStatus.PENDING) {
+            return null;
+        }
+        if (job.getAttemptCount() >= 3) {
+            job.setStatus(JobStatus.FAILED);
+            job.setNextAttemptAt(null);
+            repository.saveAndFlush(job);
+            return null;
+        }
+        if (job.getNextAttemptAt() != null && Instant.now().isBefore(job.getNextAttemptAt())) {
+            return job;
+        }
+        job.setAttemptCount(job.getAttemptCount() + 1);
+        job.setStatus(JobStatus.PROCESSING);
+        job.setNextAttemptAt(null);
+        return repository.saveAndFlush(job);
+    }
+
+    private void runAttempt(Job job) {
+        RuntimeException failure = null;
+        try {
+            // Only work exceptions are classified as permanent or transient.
+            processor.process(job);
+        } catch (RuntimeException exception) {
+            failure = exception;
+        }
+        boolean retry = failure instanceof TransientJobException && job.getAttemptCount() < 3;
+        JobStatus status = failure == null ? JobStatus.COMPLETED
+                : retry ? JobStatus.PENDING : JobStatus.FAILED;
+        transactions.executeWithoutResult(transaction -> {
+            Job current = repository.findByIdForUpdate(job.getId()).orElseThrow();
+            current.setStatus(status);
+            current.setNextAttemptAt(retry
+                    ? Instant.now().plusSeconds(job.getAttemptCount() == 1 ? 2 : 4) : null);
+            repository.saveAndFlush(current);
+        });
+        if (failure != null) {
+            log.warn("Job {} attempt {} ended as {}", job.getId(), job.getAttemptCount(), status, failure);
+        }
+        if (retry) {
+            // If this fails, PENDING + nextAttemptAt are durable and the original delivery is requeued.
+            producer.publishRetry(job.getId(), job.getAttemptCount());
+        }
     }
 }

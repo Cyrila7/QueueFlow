@@ -46,6 +46,16 @@ public class Job {
     @Column(nullable = false)
     private Instant updatedAt;
 
+    private Instant nextAttemptAt;
+
+    public Instant getNextAttemptAt() {
+        return nextAttemptAt;
+    }
+
+    public void setNextAttemptAt(Instant nextAttemptAt) {
+        this.nextAttemptAt = nextAttemptAt;
+    }
+
     protected Job() {
         // Required by JPA.
     }

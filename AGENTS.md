@@ -39,7 +39,7 @@ Planned endpoints:
 ## Reliability requirements
 
 - Allow at most three total processing attempts, including the initial attempt.
-- Use exponential backoff: five seconds before the second attempt, then ten seconds before the third.
+- Use exponential backoff: two seconds before the second attempt, then four seconds before the third.
 - Persist `attemptCount` in PostgreSQL and preserve the same job ID across retries.
 - Implement idempotent processing to prevent duplicate effects.
 - Use manual RabbitMQ acknowledgments.

@@ -6,5 +6,9 @@ import com.queueflow.entity.Job;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface JobRepository extends JpaRepository<Job, Long> {
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select j from Job j where j.id = :id")
+    Optional<Job> findByIdForUpdate(@org.springframework.data.repository.query.Param("id") Long id);
+
     Optional<Job> findByIdempotencyKey(String idempotencyKey);
 }
