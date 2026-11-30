@@ -83,7 +83,11 @@ class JobRetryTests {
         for (int attempt = 1; attempt <= 3; attempt++) {
             long start = System.nanoTime();
             Channel channel = deliver();
-            verify(channel).basicAck(7, false);
+            if (attempt < 3) {
+                verify(channel).basicAck(7, false);
+            } else {
+                verify(channel).basicNack(7, false, false);
+            }
             assertThat(reload().getAttemptCount()).isEqualTo(attempt);
             if (attempt < 3) {
                 assertThat(reload().getStatus()).isEqualTo(JobStatus.PENDING);
@@ -113,7 +117,7 @@ class JobRetryTests {
     @Test
     void permanentFailureDoesNotRetry() throws Exception {
         doThrow(new IllegalArgumentException("invalid work")).when(processor).process(any());
-        verify(deliver()).basicAck(7, false);
+        verify(deliver()).basicNack(7, false, false);
         assertThat(reload().getStatus()).isEqualTo(JobStatus.FAILED);
         assertThat(reload().getAttemptCount()).isEqualTo(1);
         assertThat(rabbit.receive(QUEUE, 200)).isNull();

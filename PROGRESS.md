@@ -1,6 +1,6 @@
 # QueueFlow progress
 
-Last updated: November 24, 2026.
+Last updated: November 29, 2026.
 
 Target: resume-ready MVP by December 1, 2026, without sacrificing understanding or correctness.
 
@@ -41,7 +41,7 @@ Limitations: tests require local PostgreSQL; listing is currently unpaginated; p
 
 Milestone 3 readability refactor verified on November 16, 2026: replaced `var` in JobService/JobController with explicit types, simplified GET methods to call repository methods directly, and added beginner-friendly comments explaining submission transactions, flushing, rollback before recovery, and constraint checks. Submission transaction boundaries and API behavior are preserved. AGENTS.md now prefers explicit Java types. `./mvnw -B test` passed all 10 existing tests with 0 failures/errors/skips.
 
-Not yet implemented: automatic crash recovery, full side-effect idempotency, or final DLQ; transactional outbox; custom metrics; frontend; CI; application containerization.
+Not yet implemented: automatic crash recovery or full side-effect idempotency; transactional outbox; custom metrics; frontend; CI; application containerization.
 
 Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B spring-boot:run` started successfully. `/actuator/health` returned HTTP 200 with overall, `db`, and `rabbit` status `UP`; `/actuator/info` returned HTTP 200 with `{}` (no custom info configured). The verification application was stopped afterward; existing containers were left running. Maven required access outside the sandbox to its cache and local services. Tests emitted non-failing Mockito/Java dynamic-agent warnings.
 
@@ -61,7 +61,7 @@ Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B
 2. [x] Implement `Job`, `JobStatus`, `JobType`, and the repository.
 3. [x] Implement the core REST API.
 4. [x] Implement RabbitMQ asynchronous processing.
-5. [ ] Complete reliability: retries/backoff and locked claims verified; final DLQ and full side-effect idempotency remain deferred.
+5. [ ] Complete reliability: retries/backoff, locked claims, and final DLQ verified; full side-effect idempotency remains deferred.
 6. [ ] Implement the transactional outbox.
 7. [ ] Add monitoring and automated tests (test important behavior throughout development).
 8. [ ] Build the React and TypeScript dashboard.
@@ -70,7 +70,7 @@ Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B
 11. [ ] Complete README and architecture documentation.
 12. [ ] Consider optional AWS deployment after the core MVP.
 
-Next feature: agree the next reliability scope before implementation; final DLQ and outbox are not implemented.
+Next feature: agree the next reliability scope before implementation; outbox and automatic crash recovery are not implemented.
 
 ## Milestone 4 — verified November 23, 2026
 
@@ -120,3 +120,26 @@ Local verification: run docker compose up -d, then ./mvnw spring-boot:run. Norma
 - This is a partial code review, not a full production reliability audit. The infrastructure-failure tests invoke the worker with mocked channels and disabled listeners; they do not prove live listener pause/requeue behavior during a broker disconnect. The confirmation-failure test completes a future exceptionally rather than exercising the five-second timeout.
 - Existing known gaps remain: database/broker dual writes, stuck PROCESSING after crashes or persistence failures, possible duplicate deliveries, classic-queue TTL transfer loss, and manual restart after infrastructure repair. No final DLQ, outbox, or automatic crash recovery was added.
 - No additional implementation changes were made for this checkpoint. The retry implementation, configuration, tests, and documentation are being committed with the requested message; no push is authorized.
+
+## DLQ support — verified November 29, 2026
+
+- RabbitConfig now declares a durable direct exchange queueflow.jobs.dlx, durable queue queueflow.jobs.dlq, and a binding keyed by queueflow.jobs. Names follow the configurable main-queue base name for isolated test environments.
+- The main queue declaration remains unchanged. Dead-letter routing is configured through an exact-name broker policy, avoiding incompatible redeclaration arguments and PRECONDITION_FAILED.
+- Inspected existing queue arguments and policies: no conflicting DLX arguments or policies were present. Applied queueflow-jobs-dlq to only the existing queueflow.jobs queue and verified its policy plus the DLX-to-DLQ binding. Existing queues, messages, and Docker volumes were not deleted. Test cleanup affects only newly created UUID-named fixtures.
+- Permanent failures and exhausted attempts commit FAILED before basicNack(requeue=false). Already-FAILED redeliveries are also NACKed, covering a lost NACK/crash after FAILED commits. Successful/completed duplicates are acknowledged normally.
+- Existing 2/4-second retry queues, publisher confirms/returns, pessimistic locking, submission idempotency, and infrastructure-error requeue/pause handling remain unchanged. JobProducer required no changes.
+- Added docs/dlq-migration.md with safe policy installation, conflict checks, operation notes, and limitations. New/fresh brokers require this policy before workers process jobs; the application does not install broker policies automatically.
+- Updated two existing terminal-outcome test assertions from ACK to NACK, retaining all 23 existing tests. Added six real-broker DLQ tests for success/completed duplicates, permanent failure, retry exhaustion, already-failed delivery, persisted attempt limit, and failed-NACK redelivery. Tests use fresh isolated queues with DLX arguments rather than modifying existing queues; policy-based migration was separately verified on the local broker.
+- Verification: ./mvnw -B clean test passed all 29 tests with 0 failures/errors/skips. Initial new-test fixture declaration and publish-synchronization issues were corrected before the final passing run. git diff --check passed. Existing non-failing JVM/Mockito warnings remain.
+- No DLQ consumer/replay, transactional outbox, crash recovery, dependencies, commits, or pushes were added.
+
+Remaining limitations: policy/DLX/binding must exist before rejecting messages; classic-queue dead-letter transfers are not guaranteed lossless and are not covered by producer confirms. Database commit and broker acknowledgment remain separate. Duplicate failed messages can create duplicate DLQ entries. Existing stuck PROCESSING, dual-write, external side-effect idempotency, and manual infrastructure-repair limitations remain. Numeric IDs missing from PostgreSQL still acknowledge as before; malformed ID text is rejected and now routes to the DLQ when policy-enabled. Earlier milestone notes about terminal messages being acknowledged are historical and superseded by this section.
+
+## GitHub preparation and DLQ review — November 29, 2026
+
+- Full automated verification passed: 29 tests, 0 failures/errors/skips.
+- Targeted reliability verification passed: JobDlqTests and JobRetryTests, 14 tests, 0 failures/errors/skips.
+- Developer-reported live verification: job #195 reached COMPLETED with one attempt; an identical duplicate submission returned HTTP 200 with the same job ID.
+- DLQ code review completed for this change: reviewed durable topology, policy-based migration and valid policy JSON, FAILED commit before terminal NACK, failed-message redelivery, successful duplicate ACKs, unchanged retry/infrastructure handling, and isolated broker tests. This review does not remove the documented production reliability gaps.
+- Inspected tracked and new files and checked for unintended changes. The commit contains only DLQ configuration/worker changes, related tests, migration documentation, and this progress update. Whitespace checks passed.
+- Preparing the local commit with message: feat: implement dead letter queue for failed jobs. Origin will be fetched and compared afterward; no push, merge, rebase, or force-push is authorized.

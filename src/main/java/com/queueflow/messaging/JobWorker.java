@@ -46,14 +46,17 @@ public class JobWorker {
             channel.basicReject(tag, false);
             return;
         }
+        boolean deadLetter = false;
         try {
             Job job = transactions.execute(transaction -> claim(id));
             if (job != null) {
-                if (job.getStatus() == JobStatus.PENDING) {
+                if (job.getStatus() == JobStatus.FAILED) {
+                    deadLetter = true;
+                } else if (job.getStatus() == JobStatus.PENDING) {
                     // Never discard an early delivery: replace it with a confirmed delayed message.
                     producer.publishRetry(id, job.getAttemptCount());
                 } else {
-                    runAttempt(job);
+                    deadLetter = runAttempt(job);
                 }
             }
         } catch (RuntimeException exception) {
@@ -65,11 +68,19 @@ public class JobWorker {
             return;
         }
         // Keep ack outside the processing catch: an ack failure must not schedule another retry.
-        channel.basicAck(tag, false);
+        if (deadLetter) {
+            // FAILED is committed before rejection; RabbitMQ routes this delivery to the DLQ.
+            channel.basicNack(tag, false, false);
+        } else {
+            channel.basicAck(tag, false);
+        }
     }
 
     private Job claim(Long id) {
         Job job = repository.findByIdForUpdate(id).orElse(null);
+        if (job != null && job.getStatus() == JobStatus.FAILED) {
+            return job; // A redelivered failure still needs to reach the DLQ.
+        }
         if (job == null || job.getStatus() != JobStatus.PENDING) {
             return null;
         }
@@ -77,7 +88,7 @@ public class JobWorker {
             job.setStatus(JobStatus.FAILED);
             job.setNextAttemptAt(null);
             repository.saveAndFlush(job);
-            return null;
+            return job;
         }
         if (job.getNextAttemptAt() != null && Instant.now().isBefore(job.getNextAttemptAt())) {
             return job;
@@ -88,7 +99,7 @@ public class JobWorker {
         return repository.saveAndFlush(job);
     }
 
-    private void runAttempt(Job job) {
+    private boolean runAttempt(Job job) {
         RuntimeException failure = null;
         try {
             // Only work exceptions are classified as permanent or transient.
@@ -113,5 +124,6 @@ public class JobWorker {
             // If this fails, PENDING + nextAttemptAt are durable and the original delivery is requeued.
             producer.publishRetry(job.getId(), job.getAttemptCount());
         }
+        return status == JobStatus.FAILED;
     }
 }
