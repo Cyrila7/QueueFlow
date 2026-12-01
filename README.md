@@ -1,49 +1,86 @@
 # QueueFlow
 
-**An asynchronous job processing system built with Java and Spring Boot.**
+**A Java/Spring Boot asynchronous job processing system built to explore reliable background work.**
 
-QueueFlow is a backend engineering project I'm building to learn how applications handle background tasks reliably without making users wait for long-running operations.
+QueueFlow accepts jobs through a REST API, persists their state in PostgreSQL, and uses RabbitMQ workers to process them asynchronously. It handles duplicate submissions and transient failures while keeping an auditable job status in the database.
 
-Instead of processing everything immediately, the system is designed to accept jobs, track their status, and process them asynchronously.
+> **Status:** Work in progress. The backend, retries, and dead-letter queue are implemented; a dashboard, CI, outbox, and crash recovery are not.
 
-## Tech Stack
+## Architecture
 
-- **Backend:** Java 21, Spring Boot
-- **Database:** PostgreSQL
-- **Message Broker:** RabbitMQ
-- **Infrastructure:** Docker Compose
-- **Planned:** React dashboard, automated testing, GitHub Actions
+```text
+Client
+  | POST /jobs, GET /jobs/{id}
+  v
+Spring Boot API ---> PostgreSQL (job state, attempts, idempotency)
+  |
+  | publish job ID after DB commit
+  v
+RabbitMQ main queue ---> Worker ---> COMPLETED
+                             |
+                             | transient failure (up to 3 attempts)
+                             v
+                        Delay queues (2s / 4s)
+                             |
+                             +----> Main queue
+                             |
+                             | permanent / exhausted failure
+                             v
+                         FAILED in PostgreSQL
+                             |
+                             v
+                       RabbitMQ dead-letter queue
+```
 
-## How It Works
+## Implemented
 
-1. A client submits a job through a REST API.
-2. Spring Boot validates the request and stores the job in PostgreSQL.
-3. The API returns a response without waiting for background processing.
-4. RabbitMQ will distribute jobs to background workers.
-5. Workers will process jobs and update their status.
+- REST endpoints for submitting jobs and checking status.
+- PostgreSQL persistence and idempotency-key checks for duplicate submissions.
+- RabbitMQ producer and worker with manual ACK/NACK handling.
+- Maximum **three** processing attempts; transient failures retry via broker-managed **2s / 4s** delay queues.
+- Row locking during claims to prevent concurrent workers from claiming the same job.
+- Durable dead-letter exchange and queue for permanent failures and exhausted retries.
+- Docker Compose for local PostgreSQL and RabbitMQ.
+- **29 automated tests passed** in the documented local verification on November 29, 2026, including broker-backed retry and DLQ tests.
 
-## Current Progress
+## Tech stack
 
-- Spring Boot REST API for job submission and status tracking
-- PostgreSQL persistence for job records
-- Idempotency-key handling to prevent duplicate submissions
-- Docker Compose setup for PostgreSQL and RabbitMQ
+**Java 21 · Spring Boot · PostgreSQL · RabbitMQ · Maven · Docker Compose**
 
-## What's Next
+## Run locally
 
-- RabbitMQ producer and worker integration
-- Automatic retries and dead-letter queue handling
-- React dashboard for monitoring jobs
-- Automated tests and CI pipeline
+Requires Java 21 and Docker Desktop with Docker Compose.
 
-## Why I Built This
+```bash
+docker compose up -d
+./mvnw spring-boot:run
+```
 
-I wanted to understand how real backend systems handle background work, duplicate requests, failures, and reliability.
+PostgreSQL is exposed at `localhost:5433`; RabbitMQ management UI is at `http://localhost:15672`.
 
-QueueFlow gives me hands-on experience with asynchronous processing, message queues, databases, and backend system design.
+**Important:** The dead-letter routing policy is not automatically installed by Spring Boot. Follow **[DLQ migration instructions](docs/dlq-migration.md)** before relying on dead-letter delivery.
 
----
+### Tests
 
-**Status:** Under active development
+```bash
+docker compose up -d
+./mvnw -B clean test
+```
 
-**Developer:** Cyril Annoh
+Integration tests require the local PostgreSQL and RabbitMQ services.
+
+## Known limitations and next steps
+
+- Database commit and broker publication are not atomic; a **transactional outbox** is planned.
+- Worker crash recovery and full external side-effect idempotency are not implemented.
+- DLQ messages are retained for investigation, but automatic replay is not implemented.
+- RabbitMQ policy setup is currently manual; classic-queue dead-letter transfers are not guaranteed lossless.
+- Planned: monitoring, React/TypeScript dashboard, application containerization, and GitHub Actions.
+
+See **[PROGRESS.md](PROGRESS.md)** for verified milestones, test results, and detailed tradeoffs.
+
+## Why I built it
+
+I wanted to understand how real backend services handle long-running tasks, retries, duplicate requests, and failures—by implementing and testing the behavior instead of just reading about it.
+
+Built by [Cyril Annoh](https://github.com/Cyrila7).
