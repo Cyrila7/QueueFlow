@@ -23,11 +23,13 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(properties = "spring.rabbitmq.listener.simple.auto-startup=false")
+@SpringBootTest(properties = {"spring.rabbitmq.listener.simple.auto-startup=false",
+        "queueflow.outbox.scheduling.enabled=false"})
 @AutoConfigureMockMvc
 class JobApiTests {
     @org.springframework.test.context.bean.override.mockito.MockitoBean
     com.queueflow.messaging.JobProducer producer;
+    @Autowired com.queueflow.repository.OutboxRepository outbox;
     @Autowired JobService service;
     @Autowired JobRepository repository;
     @Autowired MockMvc mvc;
@@ -43,7 +45,10 @@ class JobApiTests {
     void cleanup() {
         // Delete only rows belonging to this test, never unrelated developer data.
         for (String key : keys) {
-            repository.findByIdempotencyKey(key).ifPresent(repository::delete);
+            repository.findByIdempotencyKey(key).ifPresent(job -> {
+                outbox.findByJobId(job.getId()).ifPresent(outbox::delete);
+                repository.delete(job);
+            });
         }
     }
 

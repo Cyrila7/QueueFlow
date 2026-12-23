@@ -22,7 +22,8 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-@SpringBootTest(properties = "spring.rabbitmq.listener.simple.auto-startup=false")
+@SpringBootTest(properties = {"spring.rabbitmq.listener.simple.auto-startup=false",
+        "queueflow.outbox.scheduling.enabled=false"})
 class JobDlqTests {
     private static final String BASE = "queueflow.dlq.test." + UUID.randomUUID();
     private static final String INGRESS = BASE + ".delivery";

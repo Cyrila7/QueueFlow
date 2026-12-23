@@ -1,6 +1,6 @@
 # QueueFlow progress
 
-Last updated: November 29, 2026.
+Last updated: December 23, 2026.
 
 Target: resume-ready MVP by December 1, 2026, without sacrificing understanding or correctness.
 
@@ -41,7 +41,7 @@ Limitations: tests require local PostgreSQL; listing is currently unpaginated; p
 
 Milestone 3 readability refactor verified on November 16, 2026: replaced `var` in JobService/JobController with explicit types, simplified GET methods to call repository methods directly, and added beginner-friendly comments explaining submission transactions, flushing, rollback before recovery, and constraint checks. Submission transaction boundaries and API behavior are preserved. AGENTS.md now prefers explicit Java types. `./mvnw -B test` passed all 10 existing tests with 0 failures/errors/skips.
 
-Not yet implemented: automatic crash recovery or full side-effect idempotency; transactional outbox; custom metrics; frontend; CI; application containerization.
+Not yet implemented: automatic crash recovery or full side-effect idempotency; custom metrics; frontend; CI; application containerization.
 
 Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B spring-boot:run` started successfully. `/actuator/health` returned HTTP 200 with overall, `db`, and `rabbit` status `UP`; `/actuator/info` returned HTTP 200 with `{}` (no custom info configured). The verification application was stopped afterward; existing containers were left running. Maven required access outside the sandbox to its cache and local services. Tests emitted non-failing Mockito/Java dynamic-agent warnings.
 
@@ -62,7 +62,7 @@ Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B
 3. [x] Implement the core REST API.
 4. [x] Implement RabbitMQ asynchronous processing.
 5. [ ] Complete reliability: retries/backoff, locked claims, and final DLQ verified; full side-effect idempotency remains deferred.
-6. [ ] Implement the transactional outbox.
+6. [x] Implement the transactional outbox for initial job submissions.
 7. [ ] Add monitoring and automated tests (test important behavior throughout development).
 8. [ ] Build the React and TypeScript dashboard.
 9. [ ] Containerize application services.
@@ -70,7 +70,7 @@ Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B
 11. [ ] Complete README and architecture documentation.
 12. [ ] Consider optional AWS deployment after the core MVP.
 
-Next feature: agree the next reliability scope before implementation; outbox and automatic crash recovery are not implemented.
+Next feature: agree the next scope before implementation; automatic crash recovery and retry outbox support remain deferred.
 
 ## Milestone 4 — verified November 23, 2026
 
@@ -143,3 +143,41 @@ Remaining limitations: policy/DLX/binding must exist before rejecting messages; 
 - DLQ code review completed for this change: reviewed durable topology, policy-based migration and valid policy JSON, FAILED commit before terminal NACK, failed-message redelivery, successful duplicate ACKs, unchanged retry/infrastructure handling, and isolated broker tests. This review does not remove the documented production reliability gaps.
 - Inspected tracked and new files and checked for unintended changes. The commit contains only DLQ configuration/worker changes, related tests, migration documentation, and this progress update. Whitespace checks passed.
 - Preparing the local commit with message: feat: implement dead letter queue for failed jobs. Origin will be fetched and compared afterward; no push, merge, rebase, or force-push is authorized.
+
+## Milestone 6 transactional outbox — verified December 23, 2026
+
+- Added OutboxEvent with identity ID, unique job ID, published flag, createdAt callback, and nullable publishedAt. OutboxRepository reads unpublished events ordered by ID in bounded pages.
+- JobService saves the new job and its outbox event in the same existing independent PostgreSQL transaction. Either both commit or both roll back. Identical/conflicting duplicates preserve existing HTTP behavior and do not add events; unique job IDs provide an additional database safeguard.
+- Removed the initial AFTER_COMMIT event listener. JobProducer.publish now accepts a job ID directly and retains its existing persistent messages, mandatory routing, and correlated confirmation checks. Retry publishing is unchanged.
+- OutboxPublisher polls with Spring @Scheduled (default one-second fixed delay), reading at most 50 events. Each publication/mark runs in a separate transaction. The row is marked published only after confirmed, routed publication. Failed sends or failed marks leave it unpublished for the next poll.
+- OutboxSchedulingConfig enables scheduling by default; tests disable it with queueflow.outbox.scheduling.enabled=false and invoke polls explicitly. Existing messaging tests now invoke the outbox rather than expecting immediate after-commit sends. API tests clean up their own events alongside their jobs.
+- Added docs/outbox.md explaining settings, transaction choices, eventual publication, deployment limits, retention, and unchanged retry/DLQ requirements.
+- Verification: ./mvnw -B clean test passed all 37 tests with 0 failures/errors/skips (29 existing tests plus 8 outbox tests). Coverage includes atomic creation, rollback after an actual outbox insert, explicit transaction rollback, duplicate/conflicting submissions, confirmed publication, failed-send recovery, bounded repository queries, and a failed database mark causing duplicate publication that does not repeat completed worker work.
+- Direct psql inspection confirmed outbox_events columns, identity ID, unique job_id, nullable published_at, and index on (published,id). git diff --check passed.
+- Docker Desktop/services were initially stopped; they were started for verification. Repository-proxy fault-injection issues in two new tests were corrected before the final passing full run. Existing non-failing Java/Mockito warnings remain.
+- No dependencies, Kafka/CDC, Redis, microservices, commits, or pushes added.
+
+Limits and trade-offs:
+- Assume exactly one scheduled publisher instance. Multiple instances or concurrent manual polls can publish the same event; there is no distributed claim.
+- A broker acceptance followed by a crash/database failure before marking published causes republication. Worker state checks and locking remain essential; external effects are not exactly-once.
+- A transaction stays open during each bounded confirmation wait. Slow/failed events in the oldest batch can delay newer ones. Published events are retained without pruning.
+- Only new initial submissions use the outbox; existing stranded jobs are not automatically backfilled. API submission no longer depends on broker availability, but publication is eventual.
+- Retry publishing still has its existing database/broker crash windows. Stuck PROCESSING recovery, broker-internal TTL/DLQ transfer loss, side-effect idempotency, and manual infrastructure repair remain unchanged.
+- Earlier milestone statements about the initial-submission dual-write gap and absent outbox are historical and superseded by this section.
+
+## Milestone 6 live verification and finalization — December 23, 2026
+
+- Normal submission returned HTTP 202 for job 317; outbox event 28 initially had published=false and no publishedAt. The scheduled publisher marked it published at 2026-12-23 20:37:04.748662 UTC, and the worker completed the job in one attempt.
+- Identical resubmission returned HTTP 200 and job ID 317; PostgreSQL confirmed exactly one outbox event.
+- Safely stopped only RabbitMQ with queues idle. PostgreSQL remained running. Outage submission returned HTTP 202 for job 318 and persisted outbox event 29 as unpublished with null publishedAt; job stayed PENDING with zero attempts.
+- Publisher logs confirmed failed polls retained event 29. After RabbitMQ restart, event 29 became published at 2026-12-23 20:38:42.842026 UTC and job 318 reached COMPLETED with one attempt, without restarting the application.
+- All services were restored and application health returned HTTP 200 with database and RabbitMQ UP. Schema constraints and index were confirmed. docs/outbox.md includes the live evidence.
+- Remaining limits: one scheduled publisher instance; duplicate publication after broker acceptance but before a committed mark; no exactly-once external effects; bounded confirmation waits hold database transactions; older failures can delay later batches; no published-row pruning or old-job backfill; retry-publication crash windows, classic-queue dead-letter transfer loss, and stuck PROCESSING recovery remain unchanged.
+
+Finalization checks: the final ./mvnw -B clean test run passed all 37 tests with
+0 failures, errors, or skipped tests. Reviewed the complete tracked/untracked
+milestone changes and checked credential patterns, temporary/binary candidates,
+and whitespace; no secrets, temporary files, or unrelated changes were found.
+Preserved origin's newer README-only commit with a fast-forward before creating
+the milestone commit. The live application was stopped during integration testing
+to prevent its scheduler from consuming test fixtures.

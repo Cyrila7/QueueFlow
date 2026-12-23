@@ -8,14 +8,9 @@ import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 
 @Component
 public class JobProducer {
-    public record JobSubmitted(Long jobId) {
-    }
-
     private final RabbitTemplate rabbitTemplate;
     private final Queue jobsQueue;
 
@@ -24,9 +19,8 @@ public class JobProducer {
         this.jobsQueue = jobsQueue;
     }
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void publish(JobSubmitted event) {
-        send(event.jobId(), jobsQueue.getName());
+    public void publish(Long jobId) {
+        send(jobId, jobsQueue.getName());
     }
 
     public void publishRetry(Long jobId, int completedAttempts) {

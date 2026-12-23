@@ -29,7 +29,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-@SpringBootTest(properties = "spring.rabbitmq.listener.simple.auto-startup=false")
+@SpringBootTest(properties = {"spring.rabbitmq.listener.simple.auto-startup=false",
+        "queueflow.outbox.scheduling.enabled=false"})
 class JobRetryTests {
     private static final String QUEUE = "queueflow.retry.test." + UUID.randomUUID();
     @DynamicPropertySource

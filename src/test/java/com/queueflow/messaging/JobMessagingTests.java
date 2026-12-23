@@ -16,7 +16,6 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -24,7 +23,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest(properties = "spring.rabbitmq.listener.simple.auto-startup=false")
+@SpringBootTest(properties = {"spring.rabbitmq.listener.simple.auto-startup=false",
+        "queueflow.outbox.scheduling.enabled=false"})
 class JobMessagingTests {
     private static final String QUEUE = "queueflow.jobs.test." + UUID.randomUUID();
     @DynamicPropertySource
@@ -37,7 +37,9 @@ class JobMessagingTests {
     @Autowired RabbitTemplate rabbit;
     @Autowired RabbitListenerEndpointRegistry listeners;
     @Autowired PlatformTransactionManager transactionManager;
-    @Autowired ApplicationEventPublisher events;
+    @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+    com.queueflow.repository.OutboxRepository outbox;
+    @Autowired OutboxPublisher publisher;
     private final String key = UUID.randomUUID().toString();
 
     @BeforeEach
@@ -48,8 +50,21 @@ class JobMessagingTests {
     @AfterEach
     void cleanup() {
         listeners.stop();
-        repository.findByIdempotencyKey(key).ifPresent(repository::delete);
+        repository.findByIdempotencyKey(key).ifPresent(job -> {
+            outbox.findByJobId(job.getId()).ifPresent(outbox::delete);
+            repository.delete(job);
+        });
         new RabbitAdmin(rabbit.getConnectionFactory()).deleteQueue(QUEUE);
+    }
+
+    private void publishTestJob() {
+        // Never publish unrelated developer events while running this test.
+        org.mockito.Mockito.doAnswer(invocation -> repository.findByIdempotencyKey(key)
+                .flatMap(job -> outbox.findByJobId(job.getId()))
+                .filter(event -> !event.isPublished())
+                .map(java.util.List::of).orElseGet(java.util.List::of))
+                .when(outbox).findByPublishedFalseOrderByIdAsc(org.mockito.ArgumentMatchers.any());
+        publisher.publishPending();
     }
 
     @Test
@@ -57,8 +72,10 @@ class JobMessagingTests {
         CreateJobRequest request = new CreateJobRequest(JobType.GENERATE_REPORT, "{}", key);
         JobService.Submission submitted = service.submitJob(request);
         assertThat(repository.findById(submitted.job().id())).isPresent();
+        publishTestJob();
         assertThat(rabbit.receiveAndConvert(QUEUE, 3000)).isEqualTo(submitted.job().id().toString());
         assertThat(service.submitJob(request).created()).isFalse();
+        publishTestJob();
         assertThat(rabbit.receive(QUEUE, 200)).isNull();
     }
 
@@ -67,7 +84,7 @@ class JobMessagingTests {
         TransactionTemplate transaction = new TransactionTemplate(transactionManager);
         transaction.executeWithoutResult(status -> {
             Job job = repository.saveAndFlush(new Job(JobType.GENERATE_REPORT, "{}", key));
-            events.publishEvent(new JobProducer.JobSubmitted(job.getId()));
+            outbox.saveAndFlush(new com.queueflow.entity.OutboxEvent(job.getId()));
             assertThat(rabbit.receive(QUEUE, 200)).isNull();
             status.setRollbackOnly();
         });
@@ -83,6 +100,7 @@ class JobMessagingTests {
                 : listeners.getListenerContainers()) {
             container.start();
         }
+        publishTestJob();
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
         Job job;
         do {
