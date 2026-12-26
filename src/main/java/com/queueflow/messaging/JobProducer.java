@@ -31,9 +31,17 @@ public class JobProducer {
         send(jobId, jobsQueue.getName() + ".retry." + seconds + "s");
     }
 
+    public void publishDeadLetter(Long jobId) {
+        send(jobId, jobsQueue.getName() + ".dlx", jobsQueue.getName());
+    }
+
     private void send(Long jobId, String queue) {
+        send(jobId, "", queue);
+    }
+
+    private void send(Long jobId, String exchange, String queue) {
         CorrelationData correlation = new CorrelationData();
-        rabbitTemplate.convertAndSend("", queue, jobId.toString(), message -> {
+        rabbitTemplate.convertAndSend(exchange, queue, jobId.toString(), message -> {
             message.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
             return message;
         }, correlation);

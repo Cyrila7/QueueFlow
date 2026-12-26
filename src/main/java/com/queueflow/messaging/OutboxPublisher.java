@@ -35,9 +35,13 @@ public class OutboxPublisher {
             try {
                 // Each event commits independently. A failure must not roll back earlier successful events.
                 transactions.executeWithoutResult(transaction -> {
-                    OutboxEvent current = repository.findById(event.getId()).orElseThrow();
+                    OutboxEvent current = repository.findByIdForUpdate(event.getId()).orElseThrow();
                     if (!current.isPublished()) {
-                        producer.publish(current.getJobId());
+                        switch (current.getDestination()) {
+                            case MAIN -> producer.publish(current.getJobId());
+                            case RETRY -> producer.publishRetry(current.getJobId(), current.getRetryAttempt());
+                            case DLQ -> producer.publishDeadLetter(current.getJobId());
+                        }
                         // publish() returns only after broker confirmation and routing verification.
                         current.markPublished();
                         repository.saveAndFlush(current);

@@ -5,12 +5,12 @@ PostgreSQL transaction. If either insert fails, both roll back. Identical duplic
 submissions return the existing job without inserting another event.
 
 OutboxEvent stores its own ID, a unique job ID, a published flag, createdAt, and
-nullable publishedAt. It deliberately stores an ID rather than serializing the
-job payload. Hibernate creates outbox_events with an unpublished-event index
+nullable publishedAt. It stores an ID rather than serializing the job payload. Recovery now adds a
+destination (MAIN/RETRY/DLQ) and retry-attempt snapshot; the unique job_id stays. Hibernate creates outbox_events with an unpublished-event index
 under the existing local ddl-auto=update configuration.
 
 OutboxPublisher polls every second by default and retrieves at most 50 unpublished
-events ordered by ID. Each event has an independent transaction. JobProducer sends
+events ordered by ID. Each row has an independent transaction and is reloaded under a pessimistic lock. JobProducer sends
 the persistent job ID and waits for broker confirmation and mandatory routing
 verification. Only then is the event marked published. A send or database failure
 rolls back that event's mark; a later poll tries again.
@@ -41,13 +41,14 @@ A batch can take up to roughly 50 times the confirmation timeout when the broker
 is unhealthy. Repeated failures in the oldest batch can delay newer events.
 Published events are retained; no pruning or archival is included.
 
-Only initial submissions use the outbox. Retry publications still use their existing
+Initial submissions and timeout recovery use the outbox. Ordinary worker retries still use their existing
 database-update/publish/NACK sequence, including its crash windows. Classic-queue
 dead-letter transfers can lose messages during broker failures. Stuck PROCESSING
-jobs are not automatically recovered.
+jobs are now recovered by the processing-timeout scanner; see worker-recovery.md.
 
-Existing jobs are not automatically backfilled. Previously stranded PENDING jobs
-need a separate reviewed repair; this milestone does not republish old jobs.
+Initial dispatches for existing jobs are not automatically backfilled. Previously stranded PENDING jobs
+need a separate reviewed repair. Expired PROCESSING jobs can get a new recovery
+outbox row if they have none.
 
 Tests use real PostgreSQL/RabbitMQ with isolated queues and disable scheduled polls.
 Publishing tests restrict the polled fixtures to their own events, and delete only
@@ -81,3 +82,14 @@ Final automated verification on December 23, 2026: ./mvnw -B clean test passed a
 37 tests with zero failures, errors, or skips. The eight outbox tests cover atomic
 creation, rollback, duplicate submissions, confirmed publication, failed-publication
 recovery, bounded reads, and duplicate delivery after a failed database mark.
+
+## Recovery extension
+
+The one-row-per-job record is reusable. Timeout recovery atomically updates the job
+and rearms the locked outbox row, clearing published/publishedAt while retaining
+its ID/createdAt. Publishers lock and reload the row so an older send cannot erase
+the rearm. Older jobs without a record receive one under the job lock.
+
+See worker-recovery.md and migrations/worker-recovery.sql for configuration,
+attempt fencing, safe rollout, and migration details. The single-publisher and
+duplicate-publication limitations above still apply.

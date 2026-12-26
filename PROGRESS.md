@@ -1,6 +1,6 @@
 # QueueFlow progress
 
-Last updated: December 23, 2026.
+Last updated: December 26, 2026.
 
 Target: resume-ready MVP by December 1, 2026, without sacrificing understanding or correctness.
 
@@ -41,7 +41,7 @@ Limitations: tests require local PostgreSQL; listing is currently unpaginated; p
 
 Milestone 3 readability refactor verified on November 16, 2026: replaced `var` in JobService/JobController with explicit types, simplified GET methods to call repository methods directly, and added beginner-friendly comments explaining submission transactions, flushing, rollback before recovery, and constraint checks. Submission transaction boundaries and API behavior are preserved. AGENTS.md now prefers explicit Java types. `./mvnw -B test` passed all 10 existing tests with 0 failures/errors/skips.
 
-Not yet implemented: automatic crash recovery or full side-effect idempotency; custom metrics; frontend; CI; application containerization.
+Not yet implemented: full external side-effect idempotency; custom metrics; frontend; CI; application containerization.
 
 Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B spring-boot:run` started successfully. `/actuator/health` returned HTTP 200 with overall, `db`, and `rabbit` status `UP`; `/actuator/info` returned HTTP 200 with `{}` (no custom info configured). The verification application was stopped afterward; existing containers were left running. Maven required access outside the sandbox to its cache and local services. Tests emitted non-failing Mockito/Java dynamic-agent warnings.
 
@@ -70,7 +70,7 @@ Verification: `./mvnw test` passed (1 test, 0 failures/errors/skips). `./mvnw -B
 11. [ ] Complete README and architecture documentation.
 12. [ ] Consider optional AWS deployment after the core MVP.
 
-Next feature: agree the next scope before implementation; automatic crash recovery and retry outbox support remain deferred.
+Next feature: agree the next scope before implementation; ordinary retry outbox support and full external side-effect idempotency remain deferred.
 
 ## Milestone 4 — verified November 23, 2026
 
@@ -181,3 +181,46 @@ and whitespace; no secrets, temporary files, or unrelated changes were found.
 Preserved origin's newer README-only commit with a fast-forward before creating
 the milestone commit. The live application was stopped during integration testing
 to prevent its scheduler from consuming test fixtures.
+
+## Worker timeout recovery — verified December 26, 2026
+
+- Job now persists processingStartedAt when claimed. The configurable timeout defaults to 60 seconds; JobRecoveryService scans up to 50 expired PROCESSING candidates every 5 seconds.
+- Every candidate is independently locked and its deadline/status rechecked inside a transaction. Counts remain unchanged during recovery: attempts 1/2 return to PENDING with nextAttemptAt and a 2s/4s retry dispatch; attempt 3 becomes FAILED with a DLQ dispatch.
+- Existing attemptCount is the fencing token. Completion locks the row and verifies PROCESSING plus the same attempt, then checks expiry. Stale workers cannot commit results or publish extra ordinary retries.
+- An expired worker finishing before a scan performs recovery in its own completion transaction and ACKs only after a replacement dispatch commits. If recovery already ran, it preserves that durable replacement/newer result and ACKs its old delivery. Failed persistence rolls back and retains the existing infrastructure NACK/requeue/pause path.
+- Kept UNIQUE(job_id). OutboxEvent is now a reusable MAIN/RETRY/DLQ dispatch record with a retry-attempt snapshot. Recovery locks and rearms an existing row or safely creates one for a legacy job, atomically with the job update.
+- Publication locks and reloads the outbox row before send/mark, preventing an in-flight old mark from erasing a recovery rearm. Lock ordering is job then outbox; publishers acquire only outbox locks. Existing confirmed publishing and ordinary retry/DLQ handling are preserved.
+- Recovery DLQ delivery uses confirmed, mandatory publication to the existing DLX because the scanner has no original delivery to NACK. No DLQ consumer/replay was added.
+- Added docs/worker-recovery.md and docs/migrations/worker-recovery.sql. Stop old workers before rollout; add processing_started_at, destination (MAIN default), and retry_attempt; retain UNIQUE(job_id); backfill legacy PROCESSING timestamps from updated_at. A runtime fallback covers older null timestamps. SQL migration is supplied for review; local ddl-auto=update added the columns during testing.
+- Verification: final ./mvnw -B clean test in the repository passed 54 tests, 0 failures/errors/skips (37 existing plus 17 new recovery tests). Coverage includes timestamp lifecycle, timeout boundary/rechecks, both retry delays, exhaustion/DLQ, legacy missing outbox/null start time, expired completion before scan, already-recovered late completion, expired redelivery, stale success/failure, recovery rollback/requeue, failed-publication recovery, concurrent scans, published-row rearming, and publisher/recovery lock races.
+- An earlier build lost class files during compilation; an isolated source-snapshot run passed 51 tests before the last three cases were added. The final repository build with all 54 tests passed. git diff --check passed; no new dependencies, commits, or pushes.
+- Remaining risks: a slow timed-out worker can still perform duplicate external effects; fencing protects database results, not remote effects. There are no heartbeats/cancellation/exactly-once guarantees. Clock skew/jumps and timeout tuning matter. Publisher confirmation waits hold locks and can delay recovery; classic-queue TTL/NACK DLQ transfers retain loss windows. Ordinary retries still have their previous crash windows. Single-publisher deployment, manual infrastructure-listener restart, and no pruning/publication history remain limitations. Earlier notes describing crash recovery as absent are historical.
+
+## Live worker recovery — December 26, 2026
+
+- Created only isolated job 500 with identifier live-recovery-20261226-f461c4c0:
+  PROCESSING, attemptCount=1, processingStartedAt two minutes old, and no outbox.
+  No existing PROCESSING jobs, unpublished events, or queued work were present.
+- The scheduled JobRecoveryService logged recovery to PENDING at 15:44:50 ET.
+  It created outbox 113 with destination RETRY and retryAttempt=1.
+- Event 113 became published at 2026-12-26 20:44:50.769090 UTC. The worker logged
+  execution at 15:44:52.801 ET, consistent with the two-second retry queue.
+- Job 500 reached COMPLETED with attemptCount=2 at 20:44:52.806354 UTC;
+  processingStartedAt and nextAttemptAt were cleared. GET returned HTTP 200.
+  Health returned HTTP 200 with PostgreSQL and RabbitMQ UP.
+- No existing jobs/code were modified by that verification; no queues, messages,
+  or volumes were deleted. The isolated test job remains available for inspection.
+- Startup exposed a nonfatal Hibernate schema-update warning: destination used a
+  columnDefinition containing both varchar(16) and DEFAULT MAIN, which Hibernate
+  copied into invalid ALTER COLUMN TYPE SQL. Fixed only that mapping by using
+  @Column(length=16) and a separate @ColumnDefault. The existing SQL migration,
+  default MAIN, database records, and recovery behavior are preserved.
+
+Schema-warning fix verification: ./mvnw -B clean test passed all 54 tests with zero
+failures, errors, or skips. A normal application restart completed without the
+Hibernate DDL/schema-update warning or startup errors. Health returned HTTP 200
+with db/rabbit UP. The destination column remains NOT NULL varchar(16) with
+database default MAIN. Before/after row fingerprints matched for all existing
+jobs and outbox records; job 500 remains COMPLETED with two attempts. Migration
+SQL is unchanged. No recovery logic changes, commits, or pushes were made for
+this fix.

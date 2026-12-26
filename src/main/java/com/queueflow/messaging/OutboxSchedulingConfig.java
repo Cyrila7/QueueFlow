@@ -8,5 +8,5 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @EnableScheduling
 @ConditionalOnProperty(name = "queueflow.outbox.scheduling.enabled", havingValue = "true", matchIfMissing = true)
 public class OutboxSchedulingConfig {
-    // Tests disable background polls and invoke the publisher explicitly.
+    // Tests disable both scheduled polls and invoke publishing/recovery explicitly.
 }

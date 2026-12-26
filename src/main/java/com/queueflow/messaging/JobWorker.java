@@ -5,6 +5,7 @@ import java.time.Instant;
 import com.queueflow.entity.Job;
 import com.queueflow.entity.JobStatus;
 import com.queueflow.repository.JobRepository;
+import com.queueflow.service.JobRecoveryService;
 import com.rabbitmq.client.Channel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,13 +22,16 @@ public class JobWorker {
     private static final Logger log = LoggerFactory.getLogger(JobWorker.class);
     private final JobRepository repository;
     private final JobProducer producer;
+    private final JobRecoveryService recovery;
     private final JobProcessor processor;
     private final RabbitListenerEndpointRegistry listeners;
     private final TransactionTemplate transactions;
 
     public JobWorker(JobRepository repository, PlatformTransactionManager manager,
-            JobProducer producer, JobProcessor processor, RabbitListenerEndpointRegistry listeners) {
+            JobProducer producer, JobProcessor processor, RabbitListenerEndpointRegistry listeners,
+            JobRecoveryService recovery) {
         this.repository = repository;
+        this.recovery = recovery;
         this.producer = producer;
         this.processor = processor;
         this.listeners = listeners;
@@ -81,11 +85,16 @@ public class JobWorker {
         if (job != null && job.getStatus() == JobStatus.FAILED) {
             return job; // A redelivered failure still needs to reach the DLQ.
         }
+        if (job != null && job.getStatus() == JobStatus.PROCESSING) {
+            recovery.recoverIfExpired(job, Instant.now());
+            return null; // Commit a durable replacement before acknowledging an expired delivery.
+        }
         if (job == null || job.getStatus() != JobStatus.PENDING) {
             return null;
         }
         if (job.getAttemptCount() >= 3) {
             job.setStatus(JobStatus.FAILED);
+            job.setProcessingStartedAt(null);
             job.setNextAttemptAt(null);
             repository.saveAndFlush(job);
             return job;
@@ -95,6 +104,7 @@ public class JobWorker {
         }
         job.setAttemptCount(job.getAttemptCount() + 1);
         job.setStatus(JobStatus.PROCESSING);
+        job.setProcessingStartedAt(Instant.now());
         job.setNextAttemptAt(null);
         return repository.saveAndFlush(job);
     }
@@ -107,23 +117,35 @@ public class JobWorker {
         } catch (RuntimeException exception) {
             failure = exception;
         }
-        boolean retry = failure instanceof TransientJobException && job.getAttemptCount() < 3;
-        JobStatus status = failure == null ? JobStatus.COMPLETED
-                : retry ? JobStatus.PENDING : JobStatus.FAILED;
-        transactions.executeWithoutResult(transaction -> {
+        RuntimeException workFailure = failure;
+        AttemptOutcome outcome = transactions.execute(transaction -> {
             Job current = repository.findByIdForUpdate(job.getId()).orElseThrow();
-            current.setStatus(status);
+            // Fence old workers: only the current PROCESSING attempt may commit a result.
+            if (current.getStatus() != JobStatus.PROCESSING
+                    || current.getAttemptCount() != job.getAttemptCount()) {
+                return AttemptOutcome.STALE;
+            }
+            if (recovery.recoverIfExpired(current, Instant.now())) {
+                // The scanner has not run yet: persist recovery before ACKing this delivery.
+                return AttemptOutcome.RECOVERED;
+            }
+            boolean retry = workFailure instanceof TransientJobException && current.getAttemptCount() < 3;
+            current.setStatus(workFailure == null ? JobStatus.COMPLETED
+                    : retry ? JobStatus.PENDING : JobStatus.FAILED);
+            current.setProcessingStartedAt(null);
             current.setNextAttemptAt(retry
-                    ? Instant.now().plusSeconds(job.getAttemptCount() == 1 ? 2 : 4) : null);
+                    ? Instant.now().plusSeconds(current.getAttemptCount() == 1 ? 2 : 4) : null);
             repository.saveAndFlush(current);
+            return retry ? AttemptOutcome.RETRY : workFailure == null
+                    ? AttemptOutcome.COMPLETED : AttemptOutcome.FAILED;
         });
-        if (failure != null) {
-            log.warn("Job {} attempt {} ended as {}", job.getId(), job.getAttemptCount(), status, failure);
-        }
-        if (retry) {
-            // If this fails, PENDING + nextAttemptAt are durable and the original delivery is requeued.
+        if (outcome == AttemptOutcome.RETRY) {
             producer.publishRetry(job.getId(), job.getAttemptCount());
         }
-        return status == JobStatus.FAILED;
+        return outcome == AttemptOutcome.FAILED;
+    }
+
+    private enum AttemptOutcome {
+        COMPLETED, RETRY, FAILED, STALE, RECOVERED
     }
 }

@@ -21,6 +21,29 @@ public class OutboxEvent {
 
     private Instant publishedAt;
 
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 16)
+    @org.hibernate.annotations.ColumnDefault("'MAIN'")
+    private OutboxDestination destination = OutboxDestination.MAIN;
+
+    private Integer retryAttempt;
+
+    public OutboxDestination getDestination() {
+        return destination;
+    }
+
+    public Integer getRetryAttempt() {
+        return retryAttempt;
+    }
+
+    public void rearm(OutboxDestination destination, Integer retryAttempt) {
+        // This row is a reusable dispatch record, not a publication history.
+        this.destination = destination;
+        this.retryAttempt = retryAttempt;
+        published = false;
+        publishedAt = null;
+    }
+
     protected OutboxEvent() {
     }
 

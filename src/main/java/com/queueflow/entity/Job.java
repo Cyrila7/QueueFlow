@@ -46,6 +46,16 @@ public class Job {
     @Column(nullable = false)
     private Instant updatedAt;
 
+    private Instant processingStartedAt;
+
+    public Instant getProcessingStartedAt() {
+        return processingStartedAt;
+    }
+
+    public void setProcessingStartedAt(Instant processingStartedAt) {
+        this.processingStartedAt = processingStartedAt;
+    }
+
     private Instant nextAttemptAt;
 
     public Instant getNextAttemptAt() {
